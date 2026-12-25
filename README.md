@@ -1,6 +1,40 @@
 # MinDB
 
-MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。当前已完成事务管理器（TM），可以通过 Java API 分配事务编号、提交或中止事务，并在重新打开文件后查询状态。SQL、表存储和数据回滚属于后续开发计划。
+MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。目前已实现事务管理器（TM）、引用计数缓存和共享字节数组视图。可以通过 Java API 管理事务，并在重新打开文件后查询状态。
+
+## 系统架构
+
+箭头从调用方指向它依赖的组件或文件。绿色实线框表示已实现，灰色虚线框表示规划中的模块。
+
+```mermaid
+flowchart TD
+    SQL["SQL 解析与执行"] --> TBM["TBM · 表管理器"]
+    TBM --> VM["VM · 版本管理器"]
+    TBM --> IM["IM · 索引管理器"]
+    VM --> DM["DM · 数据管理器"]
+    IM --> DM
+    VM --> TM["TM · 事务管理器"]
+    DM --> TM
+    TM --> XID[("事务状态 .xid")]
+    DM --> DATA[("数据页与日志")]
+
+    subgraph Common["通用组件"]
+        Cache["AbstractCache<br/>引用计数缓存"]
+        Slice["SubArray<br/>字节数组视图"]
+    end
+    DM --> Cache
+    DM --> Slice
+
+    classDef ready fill:#d1fae5,stroke:#047857,color:#064e3b,stroke-width:2px
+    classDef planned fill:#f1f5f9,stroke:#64748b,color:#1e293b,stroke-dasharray:5 4
+    class TM,XID,Cache,Slice ready
+    class SQL,TBM,VM,IM,DM,DATA planned
+```
+
+以读取一条记录为例，表管理器将通过索引定位记录，版本管理器根据事务状态判断可见性，数据管理器负责读取记录所在的数据页。下面两个通用组件已完成，可以用于实现这条读取路径。
+
+- [AbstractCache](src/main/java/com/mindb/backend/common/AbstractCache.java) 让多个线程共享同一份资源。每次成功调用 `get(key)` 后都要配对调用 `release(key)`，最后一个使用者归还时触发释放。
+- [SubArray](src/main/java/com/mindb/backend/common/SubArray.java) 用 `[start, end)` 表示页面内的一段字节。切片与页面共享原数组，通过切片写入的内容会反映在页面上。
 
 ## 运行测试
 
@@ -12,7 +46,11 @@ cd MinDB
 mvn clean test
 ```
 
-也可以在 IntelliJ IDEA 中打开 `pom.xml`，将项目 SDK 设为 21，直接运行 [TransactionManagerTest](src/test/java/com/mindb/backend/tm/TransactionManagerTest.java)。测试使用临时目录，覆盖重启后读取、并发分配编号、提交与中止竞争、文件损坏及创建事务时的写入中断。
+也可以在 IntelliJ IDEA 中打开 `pom.xml`，将项目 SDK 设为 21，运行整个测试目录，或按组件查看测试用例。
+
+- [TransactionManagerTest](src/test/java/com/mindb/backend/tm/TransactionManagerTest.java) 验证状态持久化、并发分配编号和中断恢复。
+- [AbstractCacheTest](src/test/java/com/mindb/backend/common/AbstractCacheTest.java) 验证并发加载、容量限制、失败重试和关闭行为。
+- [SubArrayTest](src/test/java/com/mindb/backend/common/SubArrayTest.java) 验证嵌套切片、共享写入和边界检查。
 
 ## 用 JShell 观察事务状态
 
@@ -86,12 +124,12 @@ ABORTED
 
 ## 开发路线
 
-模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。后续将先实现数据管理器，再接入版本、索引和表管理。
+模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。下一步将实现数据页（`Page`）和页面缓存（`PageCache`），再接入日志和崩溃恢复。
 
 | 模块 | 职责 | 进度 |
 | --- | --- | --- |
 | TM · 事务管理器 | 事务编号、状态持久化与查询 | 已实现 |
-| DM · 数据管理器 | 数据页、缓存、日志与崩溃恢复 | 计划中 |
+| DM · 数据管理器 | 数据页、缓存、日志与崩溃恢复 | 开发中，已完成通用缓存和字节视图 |
 | VM · 版本管理器 | 多版本并发控制、事务隔离与锁 | 计划中 |
 | IM · 索引管理器 | B+ 树、等值查询与范围查找 | 计划中 |
 | TBM · 表管理器 | 表结构、字段和记录操作 | 计划中 |
