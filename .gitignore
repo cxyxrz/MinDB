@@ -3,3 +3,5 @@
 *.iml
 *.xid
 .DS_Store
+*.db
+*.db.log
