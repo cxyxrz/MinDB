@@ -3,6 +3,8 @@ package com.mindb.backend.dm.page;
 import com.mindb.backend.common.AbstractCache;
 import com.mindb.backend.dm.logger.LogRecord;
 import com.mindb.backend.dm.logger.WriteAheadLog;
+import com.mindb.backend.dm.recover.Recover;
+import com.mindb.backend.tm.TransactionManager;
 
 import java.io.Closeable;
 import java.io.EOFException;
@@ -14,6 +16,7 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.READ;
@@ -40,14 +43,21 @@ public final class PageCache implements Closeable {
 
     /** 创建空文件。maxPages 为 0 时不限制缓存页数。 */
     public static PageCache create(Path path, int maxPages) throws IOException {
-        return load(path, maxPages, true);
+        return load(path, maxPages, true, null);
     }
 
+    /** 启动时自动恢复。对于 bank.db，默认匹配同目录的 bank.xid 和 bank.db.log。 */
     public static PageCache open(Path path, int maxPages) throws IOException {
-        return load(path, maxPages, false);
+        return load(path, maxPages, false, null);
     }
 
-    private static PageCache load(Path path, int maxPages, boolean create) throws IOException {
+    /** 使用调用方已打开的配套 TM 恢复。请在开启新事务前调用，TM 由调用方负责关闭。 */
+    public static PageCache open(Path path, int maxPages, TransactionManager tm) throws IOException {
+        return load(path, maxPages, false, Objects.requireNonNull(tm));
+    }
+
+    private static PageCache load(Path path, int maxPages, boolean create, TransactionManager tm)
+            throws IOException {
         if (maxPages < 0) {
             throw new IllegalArgumentException("缓存页数不能为负数");
         }
@@ -55,9 +65,13 @@ public final class PageCache implements Closeable {
         if (create && Files.exists(logPath)) {
             throw new FileAlreadyExistsException(logPath.toString());
         }
+        String name = path.getFileName().toString();
+        String base = name.endsWith(".db") ? name.substring(0, name.length() - 3) : name;
+        Path xidPath = path.resolveSibling(base + ".xid");
         FileChannel channel = create
                 ? FileChannel.open(path, CREATE_NEW, READ, WRITE)
                 : FileChannel.open(path, READ, WRITE);
+        WriteAheadLog wal = null;
         try {
             try {
                 if (channel.tryLock() == null) {
@@ -66,16 +80,35 @@ public final class PageCache implements Closeable {
             } catch (OverlappingFileLockException e) {
                 throw new IOException("数据文件已在当前进程打开 " + path, e);
             }
+            boolean legacy = !create && Files.notExists(logPath);
+            if (legacy && (tm != null || !Files.notExists(xidPath))) {
+                throw new IOException("事务数据库缺少配套的预写日志 " + logPath);
+            }
             long size = channel.size();
-            if (size % Page.SIZE != 0 || size / Page.SIZE > Integer.MAX_VALUE) {
+            if (size > (long) Integer.MAX_VALUE * Page.SIZE || (legacy && size % Page.SIZE != 0)) {
                 throw new IOException("数据文件长度无效 " + size);
             }
-            // 首次打开旧版裸页文件时，从现有内容开始记录后续修改。
-            WriteAheadLog wal = create || Files.notExists(logPath)
-                    ? WriteAheadLog.create(logPath)
-                    : WriteAheadLog.open(logPath);
-            return new PageCache(channel, wal, maxPages, (int) (size / Page.SIZE));
+            // 只有没有事务文件的旧版裸页文件才允许从当前数据开始新建 WAL。
+            wal = create || legacy ? WriteAheadLog.create(logPath) : WriteAheadLog.open(logPath);
+            if (!create && !legacy) {
+                if (tm != null || Files.notExists(xidPath)) {
+                    Recover.run(channel, wal, tm);
+                } else {
+                    try (TransactionManager detected = TransactionManager.open(xidPath)) {
+                        Recover.run(channel, wal, detected);
+                    }
+                }
+            }
+            // WAL 可以补全尚未写完的新页，页数必须在恢复完成后计算。
+            return new PageCache(channel, wal, maxPages, (int) (channel.size() / Page.SIZE));
         } catch (IOException | RuntimeException failure) {
+            if (wal != null) {
+                try {
+                    wal.close();
+                } catch (IOException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+            }
             try {
                 channel.close();
             } catch (IOException closeFailure) {

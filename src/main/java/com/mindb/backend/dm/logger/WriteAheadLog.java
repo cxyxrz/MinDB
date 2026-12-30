@@ -89,6 +89,31 @@ public final class WriteAheadLog implements Closeable {
         return lsn;
     }
 
+    /** 下一条日志的起始偏移量，恢复时只需保存位置，无需将整条日志常驻内存。 */
+    public synchronized long position() throws IOException {
+        ensureOpen();
+        return cursor;
+    }
+
+    /** 按已知的日志位置读取，保留顺序扫描的进度。 */
+    public synchronized LogRecord readAt(long lsn) throws IOException {
+        ensureOpen();
+        if (lsn < HEADER_BYTES || lsn >= end) {
+            throw new IOException("日志位置越界 " + lsn);
+        }
+        long saved = cursor;
+        try {
+            cursor = lsn;
+            LogRecord record = readRecord();
+            if (record == null) {
+                throw new EOFException("日志记录不完整，位置 " + lsn);
+            }
+            return record;
+        } finally {
+            cursor = saved;
+        }
+    }
+
     public synchronized void rewind() throws IOException {
         ensureOpen();
         cursor = HEADER_BYTES;

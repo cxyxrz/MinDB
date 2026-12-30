@@ -1,6 +1,6 @@
 # MinDB
 
-MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。目前可通过 Java API 持久化事务状态，按 8 KiB 分页读写数据文件，共享缓存中的页面，并把修改先写入预写日志（WAL）。
+MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。目前可通过 Java API 持久化事务状态，按 8 KiB 分页读写数据文件，共享缓存中的页面，把修改先写入预写日志（WAL），在重新打开数据库时恢复页面，并通过内存索引选择有足够空间的数据页。
 
 ## 系统架构
 
@@ -16,7 +16,12 @@ flowchart TD
     VM --> TM["TM · 事务管理器"]
     DM --> TM
     TM --> XID[("事务状态 .xid")]
+    DM --> PI["PageIndex · 空闲空间索引"]
+    PI -->|重建时逐页读取| PC
     DM --> PC["PageCache · 页面缓存"]
+    PC --> R["Recover · 启动恢复"]
+    R --> TM
+    R --> WAL
     PC --> WAL[("预写日志 .db.log")]
     PC --> DATA[("数据文件 .db")]
     PC --> P["Page · 页面引用"]
@@ -30,7 +35,7 @@ flowchart TD
 
     classDef ready fill:#d1fae5,stroke:#047857,color:#064e3b,stroke-width:2px
     classDef planned fill:#f1f5f9,stroke:#64748b,color:#1e293b,stroke-dasharray:5 4
-    class TM,XID,Cache,Slice,PC,P,DATA,WAL ready
+    class TM,XID,Cache,Slice,PC,P,DATA,WAL,R,PI ready
     class SQL,TBM,VM,IM,DM planned
 ```
 
@@ -56,6 +61,8 @@ mvn clean test
 - [SubArrayTest](src/test/java/com/mindb/backend/common/SubArrayTest.java) 验证嵌套切片、共享写入和边界检查。
 - [PageTest](src/test/java/com/mindb/backend/dm/page/PageTest.java) 和 [PageCacheTest](src/test/java/com/mindb/backend/dm/page/PageCacheTest.java) 验证页边界、并发分配、脏页写回与重启读取。
 - [WriteAheadLogTest](src/test/java/com/mindb/backend/dm/logger/WriteAheadLogTest.java) 和 [PageWalTest](src/test/java/com/mindb/backend/dm/page/PageWalTest.java) 验证并发追加、尾部修复、损坏检测和跨进程的落盘顺序。
+- [RecoverTest](src/test/java/com/mindb/backend/dm/recover/RecoverTest.java) 验证重叠修改、残页修复、异常文件和重复恢复。
+- [PageIndexTest](src/test/java/com/mindb/backend/dm/pageindex/PageIndexTest.java) 验证最小适配选页、并发借用、异常归还和启动恢复后的索引重建。
 
 ## 用 JShell 观察事务状态
 
@@ -127,7 +134,7 @@ try (var cache = PageCache.open(db, 16);
 
 ## 预写日志（WAL）
 
-[PageCache](src/main/java/com/mindb/backend/dm/page/PageCache.java) 为 `demo.db` 管理同目录的 `demo.db.log`。首次打开没有日志的旧数据文件时，从现有页面开始记录后续修改。当前格式无法区分旧数据文件与丢失了日志的文件，移动数据库时应一并保留日志和事务文件。
+[PageCache](src/main/java/com/mindb/backend/dm/page/PageCache.java) 为 `demo.db` 管理同目录的 `demo.db.log`。仅当 WAL 和事务文件都不存在时，才将页边界完整的旧文件作为起点新建 WAL。存在事务文件但缺少 WAL 时会拒绝打开。移动数据库时应一并保留这三个文件。
 
 每次非空写入都先在页锁内取得修改前后的字节，再调用 [WriteAheadLog.append](src/main/java/com/mindb/backend/dm/logger/WriteAheadLog.java)。日志追加并执行 `force(true)` 成功后，页面才会改变并标脏。新建页也先记录初始化内容，再写数据文件。每条记录同步刷盘，日志按追加顺序保留，当前版本没有检查点和日志回收。
 
@@ -169,7 +176,12 @@ UPDATE xid=1 page=1 value=900
 UPDATE xid=1 page=2 value=1100
 ```
 
-示例在退出代码块时正常归还两个页面。[PageWalTest](src/test/java/com/mindb/backend/dm/page/PageWalTest.java) 还验证了另一种情况。独立 JVM 只刷出第一页，提交后直接退出。此时数据文件中的余额是 900 和 1000，日志里能读到两项修改，事务文件确认该事务已提交。自动重做和撤销将在恢复模块实现。
+[PageWalTest](src/test/java/com/mindb/backend/dm/page/PageWalTest.java) 在独立 JVM 中只刷出第一页就退出，模拟转账中断。两次实验的磁盘内容相同，恢复结果由事务状态决定。
+
+| 退出前的事务状态 | 恢复前的余额 | 重新打开后的余额 | 恢复后的事务状态 |
+| --- | --- | --- | --- |
+| COMMITTED | 900 / 1000 | 900 / 1100 | COMMITTED |
+| ACTIVE | 900 / 1000 | 1000 / 1000 | ABORTED |
 
 ### 文件格式与校验
 
@@ -183,6 +195,79 @@ UPDATE xid=1 page=2 value=1100
 | 数据 | 可变 | 新页保存初始化前缀，余下字节补零。更新依次保存等长的旧值和新值 |
 
 [LogRecord](src/main/java/com/mindb/backend/dm/logger/LogRecord.java) 负责记录编解码。`next()` 顺序读取，`rewind()` 将读游标重置到第一条日志。打开日志时会顺序校验，截去末尾未写完的记录。若文件标识、完整记录的长度校验或 CRC32C 不匹配，打开操作会报错并保留原文件。
+
+## 启动恢复（Recover）
+
+打开 `bank.db` 时，`PageCache.open(path, maxPages)` 会先锁定数据文件和 `bank.db.log`，再读取同目录的 `bank.xid`。如果已经打开配套的事务管理器，使用 `PageCache.open(path, maxPages, tm)`。调用方负责关闭传入的 TM。**在开启新事务之前完成恢复**，因为启动时所有遗留的 `ACTIVE` 事务都会中止，包括没有写入日志的事务。
+
+[Recover](src/main/java/com/mindb/backend/dm/recover/Recover.java) 按以下顺序恢复页面。
+
+1. **分析**。检查事务号、页号和分配顺序，保存未提交更新的日志位置。遇到未知事务或无法补全的缺页时，先报错再退出，保留数据文件。
+2. **撤销**。按日志逆序写回 `ACTIVE` 和 `ABORTED` 更新的旧值。一个事务连续写入同一位置时，最后退回到首次修改前的值。
+3. **重做**。按日志正序重建系统分配的页面，重放系统事务和已提交事务的新值。这样能保留后来覆盖相同字节的已提交修改。
+4. **刷盘**。数据文件同步成功后，再将遗留的活动事务标记为 `ABORTED`。恢复直接写入数据文件，不追加 WAL。中途退出后可以重新执行。
+
+继续使用上面 JShell 的 `bank` 目录。在已提交的 900 元余额上写入 700 元，刷盘后让事务保持活动状态，再打开一次数据库。
+
+```java
+try (var tm = TransactionManager.open(bank.resolve("bank.xid"));
+     var cache = PageCache.open(bank.resolve("bank.db"), 1, tm);
+     var page = cache.getPage(1)) {
+    page.write(tm.begin(), 0, amount(700));
+    page.flush();
+}
+System.out.println(ByteBuffer.wrap(Files.readAllBytes(bank.resolve("bank.db"))).getInt());
+try (var tm = TransactionManager.open(bank.resolve("bank.xid"));
+     var cache = PageCache.open(bank.resolve("bank.db"), 1, tm);
+     var page = cache.getPage(1)) {
+    System.out.println(ByteBuffer.wrap(page.read(0, 4)).getInt());
+    System.out.println(tm.status(tm.lastXid()));
+}
+```
+
+```text
+700
+900
+ABORTED
+```
+
+当前每次打开都会扫描完整的事务文件与 WAL。恢复只处理启动时的物理字节修改，运行中的 `tm.abort(xid)` 仍只改变事务状态。并发事务间的读写隔离留给 VM。
+
+## 页面空闲空间索引（PageIndex）
+
+[PageIndex](src/main/java/com/mindb/backend/dm/pageindex/PageIndex.java) 帮 DM 回答一个问题——要插入一条占用 500 字节的记录，哪一页能放下它？这里的大小要包含记录头。IM 的 B+ 树则用于按字段值查找已有记录。
+
+假设第 1 到 5 页依次剩余 100、200、300、800、1200 字节。在项目目录运行 `jshell --class-path target/classes`，用下面的例子模拟两次选页。
+
+```java
+import com.mindb.backend.dm.pageindex.PageIndex;
+
+var index = new PageIndex();
+int[] spaces = {100, 200, 300, 800, 1200};
+for (int i = 0; i < spaces.length; i++) {
+    index.update(i + 1, spaces[i]);
+}
+try (var slot = index.reserve(500).orElseThrow()) {
+    System.out.println("第一次选中第 " + slot.pageNumber() + " 页");
+    // 模拟写入。实际写入后应从页头重新读取剩余空间。
+    slot.finish(slot.freeSpace() - 500);
+}
+try (var slot = index.reserve(500).orElseThrow()) {
+    System.out.println("第二次选中第 " + slot.pageNumber() + " 页");
+}
+```
+
+```text
+第一次选中第 4 页
+第二次选中第 5 页
+```
+
+1. `update` 登记每页可连续写入的字节数。反向表按页号找到旧值，更新时移除旧位置。剩余空间为 0 的页不再参与选页。
+2. `reserve` 用 `TreeMap.ceilingEntry(500)` 找到大于等于 500 的最小键 800。同一键下的页按登记顺序取出。查询耗时为 O(log K)，K 是不同剩余空间值的数量。找不到时返回 `Optional.empty()`，由上层决定是否分配新页。
+3. 选中的第 4 页暂时退出候选集，其他线程无法通过同一个索引再次借到它。调用方通过 `PageCache` 获取页面并核对实际空间。写入后调用 `finish(300)`，第 4 页回到 300 字节这一组。第二次申请 500 字节时只剩第 5 页合适。
+4. 如果页面未修改，退出 `try` 会自动按原值归还。若异常发生在页面已修改之后，要用 `finish` 报告实际值。索引锁只保护选页和归还，磁盘读写在锁外完成。
+
+索引只保存在内存里。重启时，先由 `PageCache.open` 完成恢复，再由上层在开放写入前调用 `PageIndex.rebuild(cache, reader)`。每次只借用一页，`reader` 按页格式返回可用字节数，遇到非数据页或满页返回 0。现有裸页允许从第 0 字节写数据，因此索引不擅自解释页头。可在 [重建测试](src/test/java/com/mindb/backend/dm/pageindex/PageIndexTest.java) 中看到一个使用 4 字节偏移量的示例。
 
 ## 事务管理器的工作方式
 
@@ -213,16 +298,16 @@ UPDATE xid=1 page=2 value=1100
 
 同一实例通过对象锁串行处理编号分配和状态变更。打开文件时会申请独占文件锁。同一事务遇到并发提交与中止时，只有一个操作能决定最终状态。
 
-`begin()` 先追加并刷盘一个 `ACTIVE` 字节，再更新文件头并刷盘。如果程序在两次写入之间退出，重新打开时，TM 检测到文件末尾恰好多出一个 `ACTIVE` 字节，就会补齐文件头并保留该编号。已存在的活动事务会保持 `ACTIVE`，供后续恢复模块处理。
+`begin()` 先追加并刷盘一个 `ACTIVE` 字节，再更新文件头并刷盘。如果程序在两次写入之间退出，重新打开时，TM 检测到文件末尾恰好多出一个 `ACTIVE` 字节，就会补齐文件头并保留该编号。仅打开 TM 时，已有活动事务仍为 `ACTIVE`，由 `PageCache.open()` 在恢复数据后中止。
 
 ## 开发路线
 
-模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。下一步将结合事务状态和 WAL 实现崩溃恢复（Recover）。
+模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。下一步将实现数据项（DataItem），定义一条记录在页内的存储格式和读写方式。
 
 | 模块 | 职责 | 进度 |
 | --- | --- | --- |
 | TM · 事务管理器 | 事务编号、状态持久化与查询 | 已实现 |
-| DM · 数据管理器 | 数据页、缓存、日志与崩溃恢复 | 开发中，已完成数据页、页面缓存和 WAL |
+| DM · 数据管理器 | 数据页、记录读写、日志与崩溃恢复 | 开发中，已完成数据页、页面缓存、WAL、启动恢复和页面空闲空间索引 |
 | VM · 版本管理器 | 多版本并发控制、事务隔离与锁 | 计划中 |
 | IM · 索引管理器 | B+ 树、等值查询与范围查找 | 计划中 |
 | TBM · 表管理器 | 表结构、字段和记录操作 | 计划中 |

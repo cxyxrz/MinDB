@@ -24,7 +24,7 @@ class PageWalTest {
         return ByteBuffer.allocate(Integer.BYTES).putInt(value).array();
     }
 
-    // 独立 JVM 在提交后退出，故意不关闭页面，避免第二页走正常归还路径。
+    // 独立 JVM 只刷第一页，然后按参数决定是否提交。退出时不走页面归还路径。
     public static class Transfer {
         public static void main(String[] args) throws IOException {
             Path dir = Path.of(args[0]);
@@ -36,15 +36,17 @@ class PageWalTest {
             from.write(xid, 0, amount(900));
             to.write(xid, 0, amount(1100));
             from.flush();
-            tm.commit(xid);
+            if (Boolean.parseBoolean(args[1])) {
+                tm.commit(xid);
+            }
         }
     }
 
-    @Test
-    void committedChangesSurviveProcessExitInWalEvenWhenOnlyOnePageWasFlushed() throws Exception {
+    private void runTransfer(boolean commit) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         Process process = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
-                Transfer.class.getName(), directory.toString()).inheritIO().start();
+                Transfer.class.getName(), directory.toString(), Boolean.toString(commit))
+                .inheritIO().start();
         try {
             assertTrue(process.waitFor(15, TimeUnit.SECONDS));
             assertEquals(0, process.exitValue());
@@ -54,9 +56,18 @@ class PageWalTest {
             }
         }
 
+        assertDiskBalances(900, 1000);
+    }
+
+    private void assertDiskBalances(int first, int second) throws IOException {
         ByteBuffer disk = ByteBuffer.wrap(Files.readAllBytes(directory.resolve("bank.db")));
-        assertEquals(900, disk.getInt(0));
-        assertEquals(1000, disk.getInt(Page.SIZE));
+        assertEquals(first, disk.getInt(0));
+        assertEquals(second, disk.getInt(Page.SIZE));
+    }
+
+    @Test
+    void committedChangesSurviveProcessExitInWalEvenWhenOnlyOnePageWasFlushed() throws Exception {
+        runTransfer(true);
         try (var tm = TransactionManager.open(directory.resolve("bank.xid"));
              var log = WriteAheadLog.open(directory.resolve("bank.db.log"))) {
             assertEquals(LogRecord.Type.ALLOCATE, log.next().type());
@@ -73,6 +84,30 @@ class PageWalTest {
             assertArrayEquals(amount(1000), credit.before());
             assertArrayEquals(amount(1100), credit.after());
             assertNull(log.next());
+        }
+
+        try (var cache = PageCache.open(directory.resolve("bank.db"), 1);
+             var page = cache.getPage(2)) {
+            assertArrayEquals(amount(1100), page.read(0, 4));
+        }
+        assertDiskBalances(900, 1100);
+    }
+
+    @Test
+    void uncommittedTransferIsUndoneOnOpenAndStaysUndone() throws Exception {
+        runTransfer(false);
+        Path log = directory.resolve("bank.db.log");
+        byte[] before = Files.readAllBytes(log);
+        for (int i = 0; i < 2; i++) {
+            try (var cache = PageCache.open(directory.resolve("bank.db"), 1);
+                 var page = cache.getPage(1)) {
+                assertArrayEquals(amount(1000), page.read(0, 4));
+            }
+            assertDiskBalances(1000, 1000);
+            assertArrayEquals(before, Files.readAllBytes(log));
+            try (var tm = TransactionManager.open(directory.resolve("bank.xid"))) {
+                assertTrue(tm.isAborted(1));
+            }
         }
     }
 

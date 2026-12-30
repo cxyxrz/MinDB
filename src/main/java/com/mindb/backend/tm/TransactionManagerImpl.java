@@ -88,6 +88,12 @@ final class TransactionManagerImpl implements TransactionManager {
     }
 
     @Override
+    public synchronized long lastXid() throws IOException {
+        ensureOpen();
+        return lastXid;
+    }
+
+    @Override
     public synchronized Status status(long xid) throws IOException {
         ensureOpen();
         if (xid == SUPER_XID) {

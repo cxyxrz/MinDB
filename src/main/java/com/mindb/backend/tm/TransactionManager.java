@@ -49,6 +49,9 @@ public interface TransactionManager extends Closeable {
     /** 重复中止同一事务是安全的。已提交的事务不能中止。 */
     void abort(long xid) throws IOException;
 
+    /** 最大已分配事务号，包含尚未写入 WAL 的事务。 */
+    long lastXid() throws IOException;
+
     Status status(long xid) throws IOException;
 
     default boolean isActive(long xid) throws IOException {
