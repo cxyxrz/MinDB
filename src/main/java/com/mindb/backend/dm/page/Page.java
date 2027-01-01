@@ -91,6 +91,22 @@ public final class Page implements Closeable {
         }
     }
 
+    @FunctionalInterface
+    public interface LockedOperation<T> {
+        T run() throws IOException;
+    }
+
+    /**
+     * 同一页的多个引用共享这把锁。用于把检查、读取和写入串成一次页内操作。
+     * 回调只操作当前页，不借用其他页或关闭引用。每次 write 仍单独记录 WAL。
+     */
+    public <T> T withLock(LockedOperation<T> operation) throws IOException {
+        synchronized (frame) {
+            ensureOpen();
+            return operation.run();
+        }
+    }
+
     /** 提前写回当前页，保留引用。 */
     public void flush() throws IOException {
         synchronized (frame) {

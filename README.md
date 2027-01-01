@@ -1,6 +1,6 @@
 # MinDB
 
-MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。目前可通过 Java API 持久化事务状态，按 8 KiB 分页读写数据文件，共享缓存中的页面，把修改先写入预写日志（WAL），在重新打开数据库时恢复页面，并通过内存索引选择有足够空间的数据页。
+MinDB 是一个用 Java 21 从零实现的关系型数据库学习项目。目前可通过 Java API 持久化事务状态，按 8 KiB 分页读写数据文件，共享缓存中的页面，把修改先写入预写日志（WAL），在重新打开数据库时恢复页面，通过内存索引选择有足够空间的数据页，并按 UID 读写记录。
 
 ## 系统架构
 
@@ -16,6 +16,11 @@ flowchart TD
     VM --> TM["TM · 事务管理器"]
     DM --> TM
     TM --> XID[("事务状态 .xid")]
+    DM --> DI["DataItem · 数据项"]
+    DI --> DP["DataPage · 记录页格式"]
+    DI --> P
+    DP --> PC
+    DP --> P
     DM --> PI["PageIndex · 空闲空间索引"]
     PI -->|重建时逐页读取| PC
     DM --> PC["PageCache · 页面缓存"]
@@ -35,7 +40,7 @@ flowchart TD
 
     classDef ready fill:#d1fae5,stroke:#047857,color:#064e3b,stroke-width:2px
     classDef planned fill:#f1f5f9,stroke:#64748b,color:#1e293b,stroke-dasharray:5 4
-    class TM,XID,Cache,Slice,PC,P,DATA,WAL,R,PI ready
+    class TM,XID,Cache,Slice,PC,P,DATA,WAL,R,PI,DI,DP ready
     class SQL,TBM,VM,IM,DM planned
 ```
 
@@ -63,6 +68,7 @@ mvn clean test
 - [WriteAheadLogTest](src/test/java/com/mindb/backend/dm/logger/WriteAheadLogTest.java) 和 [PageWalTest](src/test/java/com/mindb/backend/dm/page/PageWalTest.java) 验证并发追加、尾部修复、损坏检测和跨进程的落盘顺序。
 - [RecoverTest](src/test/java/com/mindb/backend/dm/recover/RecoverTest.java) 验证重叠修改、残页修复、异常文件和重复恢复。
 - [PageIndexTest](src/test/java/com/mindb/backend/dm/pageindex/PageIndexTest.java) 验证最小适配选页、并发借用、异常归还和启动恢复后的索引重建。
+- [DataItemTest](src/test/java/com/mindb/backend/dm/dataitem/DataItemTest.java) 验证记录布局、UID、页内边界、并发追加、索引联动和中途停机恢复。
 
 ## 用 JShell 观察事务状态
 
@@ -267,7 +273,72 @@ try (var slot = index.reserve(500).orElseThrow()) {
 3. 选中的第 4 页暂时退出候选集，其他线程无法通过同一个索引再次借到它。调用方通过 `PageCache` 获取页面并核对实际空间。写入后调用 `finish(300)`，第 4 页回到 300 字节这一组。第二次申请 500 字节时只剩第 5 页合适。
 4. 如果页面未修改，退出 `try` 会自动按原值归还。若异常发生在页面已修改之后，要用 `finish` 报告实际值。索引锁只保护选页和归还，磁盘读写在锁外完成。
 
-索引只保存在内存里。重启时，先由 `PageCache.open` 完成恢复，再由上层在开放写入前调用 `PageIndex.rebuild(cache, reader)`。每次只借用一页，`reader` 按页格式返回可用字节数，遇到非数据页或满页返回 0。现有裸页允许从第 0 字节写数据，因此索引不擅自解释页头。可在 [重建测试](src/test/java/com/mindb/backend/dm/pageindex/PageIndexTest.java) 中看到一个使用 4 字节偏移量的示例。
+索引只保存在内存里。重启时，先由 `PageCache.open` 完成恢复，再由上层在开放写入前调用 `PageIndex.rebuild(cache, reader)`。每次只借用一页，`reader` 按页格式返回可用字节数，遇到非数据页或满页返回 0。记录页使用 `DataPage::freeSpace` 作为读取规则，缺少 `MINDI1` 格式标记的裸页会跳过。
+
+## 数据项（DataItem）
+
+[DataPage](src/main/java/com/mindb/backend/dm/dataitem/DataPage.java) 定义记录页格式，[DataItem](src/main/java/com/mindb/backend/dm/dataitem/DataItem.java) 表示其中一条记录。下图展示第 1 页刚写入“张三”时的内容，偏移从 0 开始，数字采用大端序。
+
+```text
+字节范围       0..5     6..7     8      9..10      11..16      17..8191
+             ┌────────┬───────┬──────┬──────────┬───────────┬────────────┐
+             │ MINDI1 │  17   │  1   │    6     │   张三    │  8175 B    │
+             └────────┴───────┴──────┴──────────┴───────────┴────────────┘
+               格式标记  空闲起点  有效位  内容字节数  UTF-8 内容    连续空闲区
+             └─── 8 B 页头 ───┘└───────── 9 B 数据项 ─────────┘
+```
+
+每条记录占用 3 字节记录头和 N 字节内容。空页最多装下 8181 字节内容，允许长度为 0 的记录。UID 的高 32 位存页号，低 32 位存记录头偏移。这里的 UID 为 `(1L << 32) | 8`，即 `4294967304`。打开记录时会从页头之后逐条检查边界，避免把内容中的字节当成另一条记录。
+
+在项目目录运行 `jshell --class-path target/classes`，试着插入“张三”，将其更新为同样占 6 字节的“李四”，再关闭数据库并按 UID 读取。示例使用系统事务。
+
+```java
+import com.mindb.backend.dm.dataitem.*;
+import com.mindb.backend.dm.page.PageCache;
+import com.mindb.backend.dm.pageindex.PageIndex;
+import java.nio.file.Files;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static com.mindb.backend.tm.TransactionManager.SUPER_XID;
+
+var db = Files.createTempDirectory("mindb-item-").resolve("demo.db");
+long uid = 0;
+try (var cache = PageCache.create(db, 1)) {
+    DataPage.create(cache);
+    var index = PageIndex.rebuild(cache, DataPage::freeSpace);
+    byte[] data = "张三".getBytes(UTF_8);
+    try (var slot = index.reserve(DataItem.storageSize(data.length)).orElseThrow();
+         var page = cache.getPage(slot.pageNumber())) {
+        try {
+            var item = DataItem.insert(page, SUPER_XID, data);
+            uid = item.uid();
+            System.out.println(uid + " " + new String(item.read(), UTF_8));
+            item.update(SUPER_XID, "李四".getBytes(UTF_8));
+        } finally {
+            slot.finish(DataPage.freeSpace(page));
+        }
+    }
+}
+try (var cache = PageCache.open(db, 1);
+     var page = cache.getPage(DataItem.pageNumber(uid))) {
+    var item = DataItem.open(page, uid).orElseThrow();
+    System.out.println(new String(item.read(), UTF_8));
+    System.out.println(DataPage.freeSpace(page));
+}
+```
+
+```text
+4294967304 张三
+李四
+8175
+```
+
+### 插入、更新和恢复
+
+- `Page.withLock` 让同一页的所有引用共用一把锁。每次插入先用系统事务写入标记为 0 的记录头并保留长度，然后更新页头的空闲起点，最后用调用方事务一次写入有效标记 1、长度和内容。三次写入均经过 WAL。
+- 如果在更新空闲起点前停机，下一次插入可覆盖这段未分配空间。如果空闲起点已推进，恢复会保留物理位置。未提交的插入恢复后标记为 0，仍可根据长度跳过它，找到后续已提交的记录。
+- `read()` 返回副本，`update` 只支持等字节数覆盖。需要改变长度时由上层插入新记录并更新引用。`invalidate` 只清除有效位，暂不回收空间。`open` 对失效记录返回空，旧引用也无法再读写它。
+- 持有记录期间保持借用的 `Page` 打开。插入后即使发生异常，也要在关闭页前按实际剩余空间归还索引。启动恢复后由调用方重建索引，自动选页和扩页将由 DataManager 统一处理。
+- 使用普通事务时由调用方管理 XID。有效位只描述物理记录状态，事务中止后的字节撤销发生在启动恢复时，运行中的事务可见性由后续 VM 处理。
 
 ## 事务管理器的工作方式
 
@@ -302,12 +373,12 @@ try (var slot = index.reserve(500).orElseThrow()) {
 
 ## 开发路线
 
-模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。下一步将实现数据项（DataItem），定义一条记录在页内的存储格式和读写方式。
+模块划分参考 [MYDB](https://github.com/CN-GuoZiyang/MYDB)。下一步将实现 DataManager，统一选页、扩页、插入和按 UID 读取记录。
 
 | 模块 | 职责 | 进度 |
 | --- | --- | --- |
 | TM · 事务管理器 | 事务编号、状态持久化与查询 | 已实现 |
-| DM · 数据管理器 | 数据页、记录读写、日志与崩溃恢复 | 开发中，已完成数据页、页面缓存、WAL、启动恢复和页面空闲空间索引 |
+| DM · 数据管理器 | 数据页、记录读写、日志与崩溃恢复 | 开发中，已完成数据页、页面缓存、WAL、启动恢复、页面空闲空间索引和数据项 |
 | VM · 版本管理器 | 多版本并发控制、事务隔离与锁 | 计划中 |
 | IM · 索引管理器 | B+ 树、等值查询与范围查找 | 计划中 |
 | TBM · 表管理器 | 表结构、字段和记录操作 | 计划中 |
